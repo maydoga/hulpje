@@ -1,6 +1,12 @@
 import AppKit
 import ApplicationServices
 
+/// The window server's id for an Accessibility window. Private, but stable for many
+/// macOS releases and used by every window manager; without it there is no exact way
+/// to ask where a window is really shown.
+@_silgen_name("_AXUIElementGetWindow")
+private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
+
 /// Where a window should end up. `restore` puts it back where it was before the
 /// first time Hulpje moved it.
 enum WindowSlot: String, CaseIterable {
@@ -248,10 +254,76 @@ enum WindowManager {
             after.map { NSStringFromRect($0) } ?? "?",
             positioned.rawValue, result.rawValue, enhanced ? 1 : 0
         )
+        checkShown(window, target: rect)
         if result != .success {
             NSLog("[Hulpje] window resize refused, error %d", result.rawValue)
         }
         return result == .success
+    }
+
+    /// An app can report one position and show the window at another. Orca
+    /// (Electron) answered y=40 while the window server had it at y=-49: the top on
+    /// the display above, the bottom 89 points short (Mo, 17 Dec 2026). The window
+    /// server is what Mo sees, so a lasting difference is corrected once.
+    ///
+    /// Electron also reports a new frame at once and shows it a moment later. Read
+    /// straight away, the window server still has the old place, and correcting that
+    /// threw the window across both displays. So the check waits until the shown
+    /// frame has stood still for three reads in a row, and leaves a window alone
+    /// whose size still differs: that is a move in progress, not an offset.
+    private static func checkShown(
+        _ window: AXUIElement,
+        target: CGRect,
+        previous: CGRect? = nil,
+        still: Int = 0,
+        attempt: Int = 0
+    ) {
+        let interval: TimeInterval = 0.05
+        let needStill = 3
+        let maxAttempts = 30      // 30 x 0.05s = 1.5s
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval) {
+            guard let shown = serverFrame(of: window), let reported = frame(of: window) else { return }
+            if shown.isClose(to: reported) { return }
+
+            let stillNow = previous.map { $0.isClose(to: shown, tolerance: 0.5) } == true ? still + 1 : 0
+            guard stillNow >= needStill else {
+                guard attempt < maxAttempts else {
+                    NSLog("[Hulpje] window %@ shown %@ never settled, reported %@",
+                          appName(of: window), NSStringFromRect(shown), NSStringFromRect(reported))
+                    return
+                }
+                checkShown(window, target: target, previous: shown, still: stillNow, attempt: attempt + 1)
+                return
+            }
+
+            let sameSize = abs(shown.width - reported.width) <= 2 && abs(shown.height - reported.height) <= 2
+            guard sameSize, reported.isClose(to: target) else {
+                NSLog("[Hulpje] window %@ shown %@ differs from reported %@, left alone",
+                      appName(of: window), NSStringFromRect(shown), NSStringFromRect(reported))
+                return
+            }
+
+            let offset = CGSize(width: shown.minX - reported.minX, height: shown.minY - reported.minY)
+            var corrected = CGPoint(x: target.minX - offset.width, y: target.minY - offset.height)
+            if let value = AXValueCreate(.cgPoint, &corrected) {
+                AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
+            }
+            NSLog("[Hulpje] window %@ shown %@ while reporting %@, shifted by %@",
+                  appName(of: window), NSStringFromRect(shown), NSStringFromRect(reported),
+                  NSStringFromSize(offset))
+        }
+    }
+
+    /// Where the window server shows the window, in the same top-left coordinates as
+    /// the Accessibility API. nil when the window has no server id.
+    private static func serverFrame(of window: AXUIElement) -> CGRect? {
+        var id: CGWindowID = 0
+        guard _AXUIElementGetWindow(window, &id) == .success, id != 0,
+              let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
+              let bounds = info.first?[kCGWindowBounds as String] as? NSDictionary
+        else { return nil }
+        return CGRect(dictionaryRepresentation: bounds as CFDictionary)
     }
 
     private static func enhancedUserInterface(of app: AXUIElement) -> Bool {

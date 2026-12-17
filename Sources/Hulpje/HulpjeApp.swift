@@ -16,10 +16,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private lazy var features: [Feature] = [keepAwake, dictation, windows, menuBar]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        keepLogWhereverStarted()
         // Fires the system Accessibility prompt on first launch; no-op afterwards.
         Accessibility.request()
         setupStatusItem()
         features.forEach { $0.start() }
+    }
+
+    /// launchd sends stderr to ~/Library/Logs/Hulpje.log. Started from Finder or
+    /// `open`, stderr is /dev/null and every NSLog is lost, which hid a whole
+    /// debugging session (17 Dec 2026). Not a terminal: append to the same file.
+    private func keepLogWhereverStarted() {
+        guard isatty(STDERR_FILENO) == 0 else { return }
+        let path = NSHomeDirectory() + "/Library/Logs/Hulpje.log"
+        let fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        guard fd >= 0 else { return }
+        dup2(fd, STDERR_FILENO)
+        close(fd)
     }
 
     private func setupStatusItem() {
