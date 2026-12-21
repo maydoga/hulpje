@@ -73,7 +73,7 @@ Spectacle's bindings, kept identical so the muscle memory carries over.
 
 | Shortcut | Action |
 | --- | --- |
-| `⌘⌥←` / `⌘⌥→` | Left / right half |
+| `⌘⌥←` / `⌘⌥→` | Left / right half; again for one third, again for two thirds, then back to half |
 | `⌘⌥↑` / `⌘⌥↓` | Top / bottom half |
 | `⌘⌥F` | Maximize |
 | `⌘⌥C` | Centre, keeping the current size |
@@ -83,6 +83,15 @@ Windows are moved through the Accessibility API on whichever display holds most 
 window, respecting the dock and the menu bar. A window in native full screen is asked to
 leave first, and Hulpje waits out the exit animation before placing it. `⌘⌥Z` then goes
 back to where the window sat before it went full screen, not to the full-screen frame.
+
+Where a window is, Hulpje asks the window server, not the app. Orca keeps reporting its old
+place after a drag to the other display in Mission Control. `scripts/test-windows/run.sh`
+replays that and the other ways this went wrong (two displays needed, about 15 seconds).
+
+A next press of `⌘⌥←` or `⌘⌥→` only moves on while the window still stands where the last
+one left it; drag it away and it starts at half again. Spectacle went half, two thirds, one
+third; the order is `WindowSlot.shares`. An app that cannot get that narrow keeps its
+minimum width and is pushed back until it fits on the screen.
 
 **Conflicts.** macOS gives a global shortcut to one app. While Spectacle is still
 running it holds these, and Hulpje's registration fails silently — so the menu marks

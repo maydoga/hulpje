@@ -22,7 +22,7 @@ echo ""
 echo "==> Code signing..."
 # Ad-hoc signing keys the Accessibility grant to the binary's cdhash, which changes
 # on every rebuild. The stable --identifier is not enough: after installing you have
-# to remove WhisperMic from System Settings > Accessibility and add it back.
+# to remove Hulpje from System Settings > Accessibility and add it back.
 codesign --force --deep --sign - --identifier "$BUNDLE_ID" "$APP_BUNDLE"
 
 echo ""

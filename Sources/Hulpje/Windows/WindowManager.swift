@@ -12,6 +12,17 @@ private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMut
 enum WindowSlot: String, CaseIterable {
     case leftHalf, rightHalf, topHalf, bottomHalf, maximize, center, restore
 
+    /// How much of the screen each next press of the same key takes, back to the start
+    /// after the last. Mo's order (21 Dec 2026); Spectacle itself went half, two thirds,
+    /// one third.
+    var shares: [CGFloat] {
+        switch self {
+        case .leftHalf, .rightHalf: return [1 / 2, 1 / 3, 2 / 3]
+        case .topHalf, .bottomHalf: return [1 / 2]
+        case .maximize, .center, .restore: return [1]
+        }
+    }
+
     var title: String {
         switch self {
         case .leftHalf: return "Left Half"
@@ -36,6 +47,19 @@ enum WindowManager {
     private static var originalFrames: [(element: AXUIElement, frame: CGRect)] = []
     private static let maxRemembered = 24
 
+    /// The last move of a window: what the next press of the same key builds on.
+    private struct Move {
+        /// Goes up with every move, so a check that is still waiting can tell that a
+        /// newer keypress has taken over and leaves the window alone.
+        var count: Int
+        var slot: WindowSlot
+        var step: Int
+        /// The screen it was placed on, and the frame the app ended up with.
+        var area: CGRect
+        var landed: CGRect?
+    }
+    private static var moves: [CGWindowID: Move] = [:]
+
     @discardableResult
     static func move(to slot: WindowSlot) -> Bool {
         guard Accessibility.isTrusted else {
@@ -43,14 +67,19 @@ enum WindowManager {
             return false
         }
         guard let window = focusedWindow() else { return false }
+        return move(window, to: slot)
+    }
+
+    @discardableResult
+    static func move(_ window: AXUIElement, to slot: WindowSlot) -> Bool {
         NSLog("[Hulpje] window %@ for %@", slot.rawValue, appName(of: window))
 
         if slot == .restore {
             guard let original = rememberedFrame(for: window) else { return false }
             forget(window)
-            guard isNativeFullScreen(window) else { return setFrame(original, on: window) }
+            guard isNativeFullScreen(window) else { return putBack(window, to: original) }
             leaveNativeFullScreen(window)
-            afterFullScreenExit(of: window) { setFrame(original, on: window) }
+            afterFullScreenExit(of: window) { putBack(window, to: original) }
             return true
         }
 
@@ -61,14 +90,14 @@ enum WindowManager {
         if isNativeFullScreen(window) {
             leaveNativeFullScreen(window)
             afterFullScreenExit(of: window) {
-                guard let current = frame(of: window) else { return }
+                guard let current = shownFrame(of: window) else { return }
                 remember(window, frame: current)
-                place(window, in: slot, from: current)
+                place(window, in: slot, from: current, startOver: true)
             }
             return true
         }
 
-        guard let current = frame(of: window) else {
+        guard let current = shownFrame(of: window) else {
             NSLog("[Hulpje] window frame unreadable for %@", appName(of: window))
             return false
         }
@@ -76,26 +105,63 @@ enum WindowManager {
         return place(window, in: slot, from: current)
     }
 
+    /// `startOver` is for a window that comes out of native full screen: whatever it
+    /// looked like before that, this is the first press.
     @discardableResult
-    private static func place(_ window: AXUIElement, in slot: WindowSlot, from current: CGRect) -> Bool {
-        let cocoaCurrent = flip(current)
-        let area = screen(containing: cocoaCurrent).visibleFrame
-        let target = frame(for: slot, in: area, current: cocoaCurrent)
-        return setFrame(flip(target), on: window)
+    private static func place(
+        _ window: AXUIElement,
+        in slot: WindowSlot,
+        from current: CGRect,
+        startOver: Bool = false
+    ) -> Bool {
+        let area = flip(screen(containing: flip(current)).visibleFrame)
+        let step = startOver ? 0 : nextStep(of: window, in: slot, area: area, current: current)
+        let target = frame(for: slot, share: slot.shares[step], in: area, current: current)
+        return setFrame(target, on: window, slot: slot, step: step, area: area)
+    }
+
+    @discardableResult
+    private static func putBack(_ window: AXUIElement, to original: CGRect) -> Bool {
+        setFrame(original, on: window, slot: .restore, step: 0, area: nil)
+    }
+
+    /// Which share of the screen this press asks for. The next one when the window still
+    /// stands where the same key left it, the first one in every other case.
+    private static func nextStep(of window: AXUIElement, in slot: WindowSlot, area: CGRect, current: CGRect) -> Int {
+        let shares = slot.shares
+        guard shares.count > 1, let reported = frame(of: window) else { return 0 }
+
+        // Compared with where it landed, not with what was asked: an app with a minimum
+        // width never becomes one third, and would otherwise be stuck at that step.
+        if let last = moves[windowID(of: window)], last.slot == slot, last.area.isClose(to: area),
+           let landed = last.landed, landed.isClose(to: reported) {
+            return (last.step + 1) % shares.count
+        }
+
+        // Placed there earlier, by hand or before Hulpje restarted. Spectacle looks at the
+        // window too. Not when the app is out of date: then it has just been dragged here.
+        guard reported.isClose(to: current) else { return 0 }
+        let match = shares.firstIndex {
+            frame(for: slot, share: $0, in: area, current: current).isClose(to: current)
+        }
+        return match.map { ($0 + 1) % shares.count } ?? 0
     }
 
     // MARK: - Geometry
 
-    private static func frame(for slot: WindowSlot, in area: CGRect, current: CGRect) -> CGRect {
+    /// In Accessibility coordinates: y grows downwards, so the top half starts at `minY`.
+    private static func frame(for slot: WindowSlot, share: CGFloat, in area: CGRect, current: CGRect) -> CGRect {
+        let width = floor(area.width * share)
+        let height = floor(area.height * share)
         switch slot {
         case .leftHalf:
-            return CGRect(x: area.minX, y: area.minY, width: area.width / 2, height: area.height)
+            return CGRect(x: area.minX, y: area.minY, width: width, height: area.height)
         case .rightHalf:
-            return CGRect(x: area.midX, y: area.minY, width: area.width / 2, height: area.height)
+            return CGRect(x: area.maxX - width, y: area.minY, width: width, height: area.height)
         case .topHalf:
-            return CGRect(x: area.minX, y: area.midY, width: area.width, height: area.height / 2)
+            return CGRect(x: area.minX, y: area.minY, width: area.width, height: height)
         case .bottomHalf:
-            return CGRect(x: area.minX, y: area.minY, width: area.width, height: area.height / 2)
+            return CGRect(x: area.minX, y: area.maxY - height, width: area.width, height: height)
         case .maximize:
             return area
         case .center:
@@ -109,6 +175,17 @@ enum WindowManager {
         case .restore:
             return current
         }
+    }
+
+    /// Where a window belongs that became `size` instead of the size of `target`. An app
+    /// with a minimum width sticks out of the screen on the right; like Spectacle, it is
+    /// pushed back until it fits.
+    private static func fit(_ target: CGRect, size: CGSize, in area: CGRect?) -> CGRect {
+        var rect = CGRect(origin: target.origin, size: size)
+        guard let area else { return rect }
+        if size.width > target.width { rect.origin.x = max(area.minX, min(rect.minX, area.maxX - size.width)) }
+        if size.height > target.height { rect.origin.y = max(area.minY, min(rect.minY, area.maxY - size.height)) }
+        return rect
     }
 
     /// The display the window mostly lives on, by its centre point. Falls back to
@@ -209,23 +286,66 @@ enum WindowManager {
         return CGRect(origin: origin, size: size)
     }
 
-    /// Position, then size, then position again: apps that clamp the size while the
-    /// window still sits on the old screen end up in the wrong place otherwise.
+    /// Puts a window at `rect` and makes sure it is really shown there.
+    ///
+    /// An app can be wrong about where its own window is. Drag Orca (Electron) to the
+    /// other display in Mission Control and Orca keeps answering with the old place.
+    /// Ask it for that same place and it does nothing, because it thinks it is there
+    /// already. So when the app and the window server disagree, the app is first told
+    /// where the window stands now; the move after that is a real one.
+    ///
+    /// Do not correct by adding the difference to the target. That is what Hulpje did
+    /// from 17 to 21 Dec 2026, and it threw the window off the screen every time: the
+    /// app was out of date, not off by a fixed distance.
     ///
     /// An app with `AXEnhancedUserInterface` switched on (set by assistive tools that
     /// watch other apps) animates every change and drops the ones that arrive while
     /// it is still moving, so it is switched off for the move and restored after.
-    /// The frame is read back: an app that answers "success" and then ignores the
-    /// size gets one more attempt, size first, and the outcome lands in the log.
     @discardableResult
-    private static func setFrame(_ rect: CGRect, on window: AXUIElement) -> Bool {
-        var origin = rect.origin
-        var size = rect.size
+    private static func setFrame(
+        _ rect: CGRect,
+        on window: AXUIElement,
+        slot: WindowSlot,
+        step: Int,
+        area: CGRect?
+    ) -> Bool {
+        let before = frame(of: window)
+        let shown = serverFrame(of: window)
+        let outOfDate = before.flatMap { b in shown.map { !$0.isClose(to: b) } } ?? false
 
-        guard let positionValue = AXValueCreate(.cgPoint, &origin),
-              let sizeValue = AXValueCreate(.cgSize, &size)
-        else { return false }
+        let result = apply(rect, to: window, in: area, startingFrom: outOfDate ? shown?.origin : nil)
+        let landed = frame(of: window)
 
+        NSLog(
+            "[Hulpje] window %@ step %d from %@%@ to %@ landed %@ (size %d)",
+            appName(of: window),
+            step + 1,
+            before.map { NSStringFromRect($0) } ?? "?",
+            outOfDate ? " but shown \(shown.map { NSStringFromRect($0) } ?? "?")" : "",
+            NSStringFromRect(rect),
+            landed.map { NSStringFromRect($0) } ?? "?",
+            result.rawValue
+        )
+
+        let id = windowID(of: window)
+        let count = (moves[id]?.count ?? 0) + 1
+        moves[id] = Move(count: count, slot: slot, step: step, area: area ?? .null, landed: landed)
+        checkShown(window, id: id, target: rect, area: area, move: count)
+        return result == .success
+    }
+
+    /// Position, then size, then position again: apps that clamp the size while the
+    /// window still sits on the old screen end up in the wrong place otherwise. An app
+    /// that answers "success" and then ignores the size gets one more try, size first.
+    ///
+    /// `start` is a place to go to first, for an app that ignores a move to where it
+    /// thinks it already is.
+    private static func apply(
+        _ rect: CGRect,
+        to window: AXUIElement,
+        in area: CGRect?,
+        startingFrom start: CGPoint?
+    ) -> AXError {
         var pid: pid_t = 0
         AXUIElementGetPid(window, &pid)
         let axApp = AXUIElementCreateApplication(pid)
@@ -233,93 +353,114 @@ enum WindowManager {
         if enhanced { setEnhancedUserInterface(false, on: axApp) }
         defer { if enhanced { setEnhancedUserInterface(true, on: axApp) } }
 
-        let before = frame(of: window)
-        let positioned = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, positionValue)
-        let result = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
-        AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, positionValue)
+        if let start { setPosition(start, of: window) }
+        setPosition(rect.origin, of: window)
+        let result = setSize(rect.size, of: window)
+        setPosition(rect.origin, of: window)
 
-        var after = frame(of: window)
-        if let landed = after, !landed.isClose(to: rect) {
-            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
-            AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, positionValue)
-            AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
-            after = frame(of: window)
+        if let landed = frame(of: window), !landed.isClose(to: rect) {
+            setSize(rect.size, of: window)
+            setPosition(rect.origin, of: window)
+            setSize(rect.size, of: window)
         }
-
-        NSLog(
-            "[Hulpje] window %@ from %@ to %@ landed %@ (position %d, size %d, enhancedUI %d)",
-            appName(of: window),
-            before.map { NSStringFromRect($0) } ?? "?",
-            NSStringFromRect(rect),
-            after.map { NSStringFromRect($0) } ?? "?",
-            positioned.rawValue, result.rawValue, enhanced ? 1 : 0
-        )
-        checkShown(window, target: rect)
-        if result != .success {
-            NSLog("[Hulpje] window resize refused, error %d", result.rawValue)
+        if let landed = frame(of: window) {
+            let fitted = fit(rect, size: landed.size, in: area)
+            if !fitted.isClose(to: landed) { setPosition(fitted.origin, of: window) }
         }
-        return result == .success
+        return result
     }
 
-    /// An app can report one position and show the window at another. Orca
-    /// (Electron) answered y=40 while the window server had it at y=-49: the top on
-    /// the display above, the bottom 89 points short (Mo, 17 Dec 2026). The window
-    /// server is what Mo sees, so a lasting difference is corrected once.
-    ///
-    /// Electron also reports a new frame at once and shows it a moment later. Read
-    /// straight away, the window server still has the old place, and correcting that
-    /// threw the window across both displays. So the check waits until the shown
-    /// frame has stood still for three reads in a row, and leaves a window alone
-    /// whose size still differs: that is a move in progress, not an offset.
+    /// Looks at the window server, which is what Mo sees, until the window stands
+    /// where it should. Electron reports a new frame at once and shows it a moment
+    /// later, so a difference only counts once the window has stood still for three
+    /// reads in a row. Then it gets one more real move, and the outcome lands in the log.
     private static func checkShown(
         _ window: AXUIElement,
+        id: CGWindowID,
         target: CGRect,
+        area: CGRect?,
+        move: Int,
         previous: CGRect? = nil,
         still: Int = 0,
-        attempt: Int = 0
+        attempt: Int = 0,
+        mayRetry: Bool = true
     ) {
         let interval: TimeInterval = 0.05
         let needStill = 3
         let maxAttempts = 30      // 30 x 0.05s = 1.5s
 
         DispatchQueue.main.asyncAfter(deadline: .now() + interval) {
-            guard let shown = serverFrame(of: window), let reported = frame(of: window) else { return }
-            if shown.isClose(to: reported) { return }
+            guard let last = moves[id], last.count == move,
+                  let shown = serverFrame(of: window), let reported = frame(of: window)
+            else { return }
+            if shown.isClose(to: target) {
+                moves[id]?.landed = reported
+                return
+            }
 
             let stillNow = previous.map { $0.isClose(to: shown, tolerance: 0.5) } == true ? still + 1 : 0
-            guard stillNow >= needStill else {
-                guard attempt < maxAttempts else {
-                    NSLog("[Hulpje] window %@ shown %@ never settled, reported %@",
-                          appName(of: window), NSStringFromRect(shown), NSStringFromRect(reported))
-                    return
-                }
-                checkShown(window, target: target, previous: shown, still: stillNow, attempt: attempt + 1)
+            if stillNow < needStill, attempt < maxAttempts {
+                checkShown(window, id: id, target: target, area: area, move: move, previous: shown,
+                           still: stillNow, attempt: attempt + 1, mayRetry: mayRetry)
                 return
             }
 
-            let sameSize = abs(shown.width - reported.width) <= 2 && abs(shown.height - reported.height) <= 2
-            guard sameSize, reported.isClose(to: target) else {
-                NSLog("[Hulpje] window %@ shown %@ differs from reported %@, left alone",
-                      appName(of: window), NSStringFromRect(shown), NSStringFromRect(reported))
+            // Larger than asked and in its place: the app has a minimum size, this is it.
+            let wanted = fit(target, size: reported.size, in: area)
+            let tooSmall = reported.width < target.width - 2 || reported.height < target.height - 2
+            if shown.isClose(to: wanted), !tooSmall {
+                moves[id]?.landed = reported
                 return
             }
 
-            let offset = CGSize(width: shown.minX - reported.minX, height: shown.minY - reported.minY)
-            var corrected = CGPoint(x: target.minX - offset.width, y: target.minY - offset.height)
-            if let value = AXValueCreate(.cgPoint, &corrected) {
-                AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
-            }
-            NSLog("[Hulpje] window %@ shown %@ while reporting %@, shifted by %@",
+            // Reported somewhere else than where it was left: someone is dragging it, hands off.
+            let left = last.landed?.origin ?? target.origin
+            let untouched = abs(reported.minX - left.x) <= 2 && abs(reported.minY - left.y) <= 2
+            let outOfDate = !shown.isClose(to: reported)
+            let misplaced = !reported.isClose(to: wanted)
+            let retry = mayRetry && untouched && (outOfDate || tooSmall || misplaced) && stillNow >= needStill
+            NSLog("[Hulpje] window %@ shown %@ reported %@ wanted %@, %@",
                   appName(of: window), NSStringFromRect(shown), NSStringFromRect(reported),
-                  NSStringFromSize(offset))
+                  NSStringFromRect(target), retry ? "once more" : "left alone")
+            guard retry else { return }
+
+            // Never the place the app thinks it is at, or it ignores this one too.
+            let start = outOfDate ? shown.origin : CGPoint(x: shown.minX, y: shown.minY + 8)
+            _ = apply(target, to: window, in: area, startingFrom: start)
+            moves[id]?.landed = frame(of: window)
+            checkShown(window, id: id, target: target, area: area, move: move, mayRetry: false)
         }
+    }
+
+    @discardableResult
+    private static func setPosition(_ origin: CGPoint, of window: AXUIElement) -> AXError {
+        var origin = origin
+        guard let value = AXValueCreate(.cgPoint, &origin) else { return .failure }
+        return AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, value)
+    }
+
+    @discardableResult
+    private static func setSize(_ size: CGSize, of window: AXUIElement) -> AXError {
+        var size = size
+        guard let value = AXValueCreate(.cgSize, &size) else { return .failure }
+        return AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, value)
+    }
+
+    private static func windowID(of window: AXUIElement) -> CGWindowID {
+        var id: CGWindowID = 0
+        return _AXUIElementGetWindow(window, &id) == .success ? id : 0
+    }
+
+    /// Where Mo sees the window. The app's own answer only when the server has none.
+    private static func shownFrame(of window: AXUIElement) -> CGRect? {
+        serverFrame(of: window) ?? frame(of: window)
     }
 
     /// Where the window server shows the window, in the same top-left coordinates as
     /// the Accessibility API. nil when the window has no server id.
     private static func serverFrame(of window: AXUIElement) -> CGRect? {
-        var id: CGWindowID = 0
-        guard _AXUIElementGetWindow(window, &id) == .success, id != 0,
+        let id = windowID(of: window)
+        guard id != 0,
               let info = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]],
               let bounds = info.first?[kCGWindowBounds as String] as? NSDictionary
         else { return nil }
