@@ -1,7 +1,7 @@
 import Cocoa
 
 /// Hulpje is a menu bar app that collects the small macOS conveniences worth having:
-/// dictation, window tiling, a tidier menu bar, a Mac that stays awake. Each of those is a `Feature`; this
+/// dictation, window tiling, a tidier menu bar, a Mac that stays awake, text replacement. Each of those is a `Feature`; this
 /// delegate owns the status item and hands the menu around.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -10,16 +10,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private lazy var dictation = DictationFeature(refresh: { [weak self] in self?.updateIcon() })
     private lazy var windows = WindowFeature()
     private lazy var menuBar = MenuBarFeature()
+    private lazy var replacements = ReplacementFeature()
     private lazy var keepAwake = KeepAwakeFeature(refresh: { [weak self] in self?.updateIcon() })
 
     /// Order here is the order in the menu, after Keep Awake, which always comes first.
-    private lazy var features: [Feature] = [keepAwake, dictation, windows, menuBar]
+    private lazy var features: [Feature] = [keepAwake, dictation, replacements, windows, menuBar]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         keepLogWhereverStarted()
         // Fires the system Accessibility prompt on first launch; no-op afterwards.
         Accessibility.request()
         setupStatusItem()
+        NSApp.mainMenu = Self.editingMenu()
         features.forEach { $0.start() }
     }
 
@@ -33,6 +35,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard fd >= 0 else { return }
         dup2(fd, STDERR_FILENO)
         close(fd)
+    }
+
+    /// Never visible, a menu bar app has no menus of its own. But without it ⌘C, ⌘V, ⌘Z
+    /// and ⌘W do nothing in Hulpje's windows.
+    private static func editingMenu() -> NSMenu {
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let main = NSMenu()
+        main.addItem(NSMenuItem()) // The first one is always the app menu.
+        let item = NSMenuItem()
+        item.submenu = edit
+        main.addItem(item)
+        return main
     }
 
     private func setupStatusItem() {

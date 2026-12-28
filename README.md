@@ -6,6 +6,7 @@ a dictation tool; it is now a place to keep adding things.
 | Feature | What it does | Shortcuts |
 | --- | --- | --- |
 | **Dictation** | Hold a hotkey, speak, get the transcript pasted at the cursor | `⌃⌥⌘Space` |
+| **Text Replacement** | Type a short code in any app, get the full text: `;mail` becomes your address | menu → Text Replacement… |
 | **Windows** | Tile the focused window, a drop-in for the retired Spectacle | `⌘⌥←` `⌘⌥→` `⌘⌥↑` `⌘⌥↓` `⌘⌥F` `⌘⌥C` `⌘⌥Z` |
 | **Menu Bar** | Collapse the third-party menu bar icons, like Ice or Dozer | click the chevron |
 | **Keep Awake** | Neither the Mac nor the display sleeps while it is on, not even with the lid closed; a guard puts it back if anything switches it off. A cup next to the menu bar icon shows it is on; the menu shows since when the Mac has been awake and the battery | switch at the top of the menu |
@@ -34,7 +35,7 @@ security add-generic-password -a claude-mcp -s OPENAI_API_KEY -w sk-your-key-her
 ## Grant Accessibility permission
 
 Everything except plain recording needs Accessibility: pasting at the cursor, moving
-other apps' windows, watching the pointer for menu bar auto-hide. On first launch macOS
+other apps' windows, replacing text, watching the pointer for menu bar auto-hide. On first launch macOS
 prompts, or open:
 
 **System Settings → Privacy & Security → Accessibility → add Hulpje**
@@ -66,6 +67,23 @@ as plaintext, or in this repo.
 No internet, an API error, an empty result: the WAV stays on disk and the menu offers
 **Retry Last Recording** (`⌘R`), plus a **Failed Recordings** submenu when more than one
 is waiting. Up to 10 failed recordings are kept; the oldest drops off.
+
+## Text Replacement
+
+macOS has this under Keyboard settings, but leaves the work to each app, and many skip it.
+Hulpje watches the keys below the apps and types the text itself, so it works in all of them
+and leaves the clipboard alone. The first launch takes over the list from macOS; after that
+the two are separate, and the macOS list keeps syncing to the iPhone.
+
+A shortcut that starts with a symbol fires on its last character. One that starts with a
+letter, or that is the beginning of a longer one, waits for a space, punctuation or Return.
+
+Password fields lock the keyboard, so nothing typed there reaches Hulpje and shortcuts do
+nothing there. Some apps forget to unlock it; the window then names the app. Nothing typed
+is stored or logged.
+
+`scripts/test-replacements/run.sh` tests it with real key events without touching the app in
+front; give it a folder and it also writes pictures of the window there.
 
 ## Windows
 
@@ -128,6 +146,7 @@ Sources/Hulpje/
   HulpjeApp.swift        status item, menu assembly
   Core/                  Feature protocol, hotkeys, Accessibility, Keychain, toast
   Dictation/             recording, transcription, paste
+  Replacements/          key listener, list, window
   Windows/               Accessibility-based tiling
   MenuBar/               status item collapsing
 ```
